@@ -51,6 +51,7 @@ class PaymentAccountsConfig {
             .help("Provider HTTP call latency in milliseconds, including the response body.")
             .quantile(0.5, 0.01)
             .quantile(0.8, 0.005)
+            .quantile(0.95, 0.005)
             .quantile(0.99, 0.005)
             .labelNames("service", "account", "status_code")
             .register(registry.prometheusRegistry)

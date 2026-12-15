@@ -3,6 +3,7 @@ package ru.quipy.payments.logic
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.prometheus.metrics.core.metrics.Summary
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
@@ -45,9 +46,47 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
+    @Volatile
+    private var p95Millis = Long.MAX_VALUE
+    private var responseCount = 0
+
+    @Synchronized
+    private fun updateP95() {
+        if (p95Millis != Long.MAX_VALUE)
+            return
+        if (++responseCount < 100)
+            return
+
+        val point = requestLatency.collect().dataPoints.firstOrNull {
+            it.labels["service"] == serviceName &&
+            it.labels["account"] == accountName &&
+            it.labels["status_code"] == "200"
+        } ?: return
+
+        val p95 = point.quantiles.firstOrNull { it.quantile == 0.99 }?.value ?: return
+        if (p95.isFinite() && p95 > 0) {
+            p95Millis = kotlin.math.ceil(p95).toLong()
+            logger.info("[$accountName] p95 timeout: $p95Millis ms")
+        }
+    }
+
     private val client = OkHttpClient.Builder()
         .retryOnConnectionFailure(false)
         .readTimeout(Duration.ZERO)
+        .addInterceptor { chain ->
+            val timeoutMillis = TimeUnit.NANOSECONDS.toMillis(
+                chain.call().timeout().timeoutNanos()
+            )
+
+            val providerTimeout = Duration.ofMillis(maxOf(1L, timeoutMillis - 100L))
+
+            val request = chain.request()
+            val url = request.url.newBuilder()
+                .setQueryParameter("timeout", providerTimeout.toString())
+                .build()
+
+            chain.proceed(request.newBuilder().url(url).build())
+        }
         .eventListenerFactory {
             object : EventListener() {
                 private var started = 0L
@@ -68,6 +107,7 @@ class PaymentExternalSystemAdapterImpl(
 
                 override fun callEnd(call: Call) {
                     observe(statusCode)
+                    if (statusCode == "200" && p95Millis == Long.MAX_VALUE) updateP95()
                 }
 
                 override fun callFailed(call: Call, ioe: IOException) {
@@ -86,9 +126,14 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         val latestStart = deadline - requestAverageProcessingTime.toMillis()
+        var attempts = 0
+
         while (true) {
-            val shouldRetry = performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, latestStart)
-            if (!shouldRetry) return
+            val shouldRetry = performPaymentAttempt(
+                paymentId, amount, paymentStartedAt, deadline, latestStart
+            )
+
+            if (!shouldRetry || ++attempts >= 3) return
         }
     }
 
@@ -150,7 +195,13 @@ class PaymentExternalSystemAdapterImpl(
                 throw PaymentRetryException("There is no time for payment")
             }
             val call = client.newCall(request)
-            call.timeout().timeout(remaining, TimeUnit.MILLISECONDS)
+            val timeout = if (p95Millis == Long.MAX_VALUE) {
+                remaining
+            } else {
+                minOf(remaining, p95Millis + 100L)
+            }
+
+            call.timeout().timeout(timeout, TimeUnit.MILLISECONDS)
 
             call.execute().use { response ->
                 val responseBody = response.body?.string()
@@ -169,7 +220,7 @@ class PaymentExternalSystemAdapterImpl(
                     it.logProcessing(body.result, now(), transactionId, reason = body.message)
                 }
 
-                response.isSuccessful && !body.result && body.message == "Temporary error"
+                response.code == 408 || (response.isSuccessful && !body.result && body.message == "Temporary error")
             }
         } catch (e: Exception) {
             when (e) {
