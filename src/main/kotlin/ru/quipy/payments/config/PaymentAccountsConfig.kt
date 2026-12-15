@@ -18,6 +18,10 @@ import java.net.http.HttpResponse
 import java.util.*
 import java.time.Duration
 
+import ru.quipy.common.utils.LeakingBucketRateLimiter
+import ru.quipy.common.utils.TokenBucketRateLimiter
+import java.util.concurrent.TimeUnit
+
 
 @Configuration
 class PaymentAccountsConfig {
@@ -61,10 +65,17 @@ class PaymentAccountsConfig {
                     paymentService,
                     paymentProviderHostPort,
                     token,
-                    SlidingWindowRateLimiter(
-                        it.rateLimitPerSec.toLong(),
-                        Duration.ofSeconds(1)
+                    LeakingBucketRateLimiter(
+                        rate = 1L,
+                        window = Duration.ofMillis((1000L + it.rateLimitPerSec - 1) / it.rateLimitPerSec),
+                        bucketSize = 1
                     ),
+                    // TokenBucketRateLimiter(
+                    //     rate = 1,
+                    //     bucketMaxCapacity = 1,
+                    //     window = (1000L + it.rateLimitPerSec - 1) / it.rateLimitPerSec,
+                    //     timeUnit = TimeUnit.MILLISECONDS
+                    // ),
                     OngoingWindow(it.parallelRequests)
                 )
             }

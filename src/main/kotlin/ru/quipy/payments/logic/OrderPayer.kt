@@ -4,6 +4,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
+import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.web.server.ResponseStatusException
 import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
@@ -11,6 +12,7 @@ import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.RejectedExecutionException
@@ -44,13 +46,13 @@ class OrderPayer(
         ThreadPoolExecutor.AbortPolicy()
     )
 
-    fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
+    fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): CompletableFuture<Long> {
         val createdAt = System.currentTimeMillis()
         val account = paymentService.tryReserveAccount(deadline)
-            ?: throw ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "No payment account resource available")
+            ?: throw PaymentRetryException("No payment account resource available")
 
-        try {
-            paymentExecutor.submit {
+        return try {
+            CompletableFuture.supplyAsync({
                 try {
                     val createdEvent = paymentESService.create {
                         it.create(
@@ -62,17 +64,24 @@ class OrderPayer(
                     logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
 
                     paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, account)
+                    createdAt
                 } finally {
                     account.release()
                 }
-            }
+            }, paymentExecutor)
         } catch (e: RejectedExecutionException) {
             account.release()
-            throw ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Payment executor is busy")
+            throw PaymentRetryException("Payment executor is busy")
         } catch (e: Exception) {
             account.release()
             throw e
         }
-        return createdAt
+    }
+}
+
+internal class PaymentRetryException(reason: String) :
+    ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, reason) {
+    override fun getHeaders(): HttpHeaders = HttpHeaders().apply {
+        set(HttpHeaders.RETRY_AFTER, (System.currentTimeMillis() + 100L).toString())
     }
 }

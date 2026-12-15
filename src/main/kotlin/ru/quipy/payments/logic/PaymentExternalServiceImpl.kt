@@ -13,6 +13,7 @@ import ru.quipy.payments.api.PaymentAggregate
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.TimeUnit
 
 
 // Advice: always treat time as a Duration
@@ -41,54 +42,60 @@ class PaymentExternalSystemAdapterImpl(
     private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(Duration.ZERO).build()
 
     override fun tryReserve(deadline: Long): Boolean {
-        return isEnabled() && now() < deadline - requestAverageProcessingTime.toMillis() && ongoingWindow.tryAcquire()
+        if (!isEnabled() || now() >= deadline - requestAverageProcessingTime.toMillis()) return false
+        return ongoingWindow.tryAcquire()
     }
 
     override fun release() = ongoingWindow.release()
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+        val latestStart = deadline - requestAverageProcessingTime.toMillis()
+        while (true) {
+            val shouldRetry = performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, latestStart)
+            if (!shouldRetry) return
+        }
+    }
+
+    private fun awaitPermit(latestStart: Long): Boolean {
+        while (true) {
+            val remaining = latestStart - now()
+            if (remaining <= 0) return false
+            if (rateLimiter.tick()) return true
+            try {
+                Thread.sleep(minOf(10L, remaining))
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw e
+            }
+        }
+    }
+
+    private fun performPaymentAttempt(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        latestStart: Long
+    ): Boolean {
+        val permitted = awaitPermit(latestStart)
+
         logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
         val transactionId = UUID.randomUUID()
-        val timeout = deadline - requestAverageProcessingTime.toMillis()
-        try {
+        return try {
             val request = Request.Builder().run {
                 url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
                 post(emptyBody)
             }.build()
 
-            if (now() >= timeout) {
+            if (!permitted || now() >= latestStart) {
                 paymentESService.update(paymentId) {
                     it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
                 }
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, now(), transactionId, reason = "There is no time for payment")
                 }
-                return
-            }
-
-            while (!rateLimiter.tick()) {
-                if (now() < timeout) {
-                    Thread.sleep(minOf(10L, timeout - now()))
-                    continue
-                }
-                paymentESService.update(paymentId) {
-                    it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-                }
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "There is no time for payment, could not acquire in rate limiter")
-                }
-                return
-            }
-
-            if (now() >= timeout) {
-                paymentESService.update(paymentId) {
-                    it.logSubmission(false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-                }
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), transactionId, reason = "There is no time for payment")
-                }
-                return
+                throw PaymentRetryException("There is no time for payment")
             }
 
             // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
@@ -99,11 +106,22 @@ class PaymentExternalSystemAdapterImpl(
 
             logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
-            client.newCall(request).execute().use { response ->
+            val remaining = deadline - now()
+            if (remaining <= 0) {
+                paymentESService.update(paymentId) {
+                    it.logProcessing(false, now(), transactionId, reason = "There is no time for payment")
+                }
+                throw PaymentRetryException("There is no time for payment")
+            }
+            val call = client.newCall(request)
+            call.timeout().timeout(remaining, TimeUnit.MILLISECONDS)
+
+            call.execute().use { response ->
+                val responseBody = response.body?.string()
                 val body = try {
-                    mapper.readValue(response.body?.string(), ExternalSysResponse::class.java)
+                    mapper.readValue(responseBody, ExternalSysResponse::class.java)
                 } catch (e: Exception) {
-                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: ${response.body?.string()}")
+                    logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: $responseBody")
                     ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, e.message)
                 }
 
@@ -114,9 +132,13 @@ class PaymentExternalSystemAdapterImpl(
                 paymentESService.update(paymentId) {
                     it.logProcessing(body.result, now(), transactionId, reason = body.message)
                 }
+
+                response.isSuccessful && !body.result && body.message == "Temporary error"
             }
         } catch (e: Exception) {
             when (e) {
+                is PaymentRetryException -> throw e
+
                 is SocketTimeoutException -> {
                     logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
                     paymentESService.update(paymentId) {
@@ -132,6 +154,7 @@ class PaymentExternalSystemAdapterImpl(
                     }
                 }
             }
+            false
         }
     }
 

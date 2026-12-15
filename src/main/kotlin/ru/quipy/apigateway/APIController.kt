@@ -7,6 +7,7 @@ import org.springframework.web.bind.annotation.*
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import java.util.*
+import java.util.concurrent.CompletableFuture
 
 @RestController
 class APIController {
@@ -55,15 +56,16 @@ class APIController {
     }
 
     @PostMapping("/orders/{orderId}/payment")
-    fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): PaymentSubmissionDto {
+    fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): CompletableFuture<PaymentSubmissionDto> {
         val paymentId = UUID.randomUUID()
         val order = orderRepository.findById(orderId)
             ?: throw IllegalArgumentException("No such order $orderId")
 
 
-        val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline)
-        orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-        return PaymentSubmissionDto(createdAt, paymentId)
+        return orderPayer.processPayment(orderId, order.price, paymentId, deadline).thenApply { createdAt ->
+            orderRepository.save(order.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
+            PaymentSubmissionDto(createdAt, paymentId)
+        }
     }
 
     class PaymentSubmissionDto(
