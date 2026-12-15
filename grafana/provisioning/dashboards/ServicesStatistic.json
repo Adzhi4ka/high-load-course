@@ -3468,6 +3468,87 @@
       ],
       "title": "Jetty Statistics",
       "type": "row"
+    },
+    {
+      "type": "row",
+      "id": 711,
+      "title": "Payment provider latency",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 712,
+      "title": "HTTP response duration by quantile",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 16,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "payment_provider_request_latency_milliseconds{service=~\"$service\",status_code=~\"[0-9]{3}\",quantile!=\"\"}",
+          "legendFormat": "{{account}} \u00b7 HTTP {{status_code}} q={{quantile}} \u00b7 {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 713,
+      "title": "HTTP attempts by status",
+      "gridPos": {
+        "x": 16,
+        "y": 8,
+        "w": 8,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "PBFA97CFB590B2093"
+          },
+          "expr": "rate(payment_provider_request_latency_milliseconds_count{service=~\"$service\"}[1m])",
+          "legendFormat": "{{account}} \u00b7 {{status_code}} \u00b7 {{instance}}",
+          "range": true
+        }
+      ]
     }
   ],
   "preload": false,
@@ -3514,6 +3595,6 @@
   "timezone": "",
   "title": "Services statistic",
   "uid": "KVr-Vmpnz",
-  "version": 4,
+  "version": 6,
   "weekStart": ""
 }

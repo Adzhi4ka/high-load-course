@@ -2,14 +2,19 @@ package ru.quipy.payments.logic
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import io.prometheus.metrics.core.metrics.Summary
+import okhttp3.Call
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.Response
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.common.utils.RateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.*
@@ -23,7 +28,8 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     private val rateLimiter: RateLimiter,
-    private val ongoingWindow: OngoingWindow
+    private val ongoingWindow: OngoingWindow,
+    private val requestLatency: Summary
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -39,7 +45,37 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(Duration.ZERO).build()
+    private val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .readTimeout(Duration.ZERO)
+        .eventListenerFactory {
+            object : EventListener() {
+                private var started = 0L
+                private var statusCode = "unknown"
+
+                override fun callStart(call: Call) {
+                    started = System.nanoTime()
+                }
+
+                override fun responseHeadersEnd(call: Call, response: Response) {
+                    statusCode = response.code.toString()
+                }
+
+                private fun observe(status: String) {
+                    val elapsedMs = (System.nanoTime() - started) / 1_000_000.0
+                    requestLatency.labelValues(serviceName, accountName, status).observe(elapsedMs)
+                }
+
+                override fun callEnd(call: Call) {
+                    observe(statusCode)
+                }
+
+                override fun callFailed(call: Call, ioe: IOException) {
+                    observe("io_error")
+                }
+            }
+        }
+        .build()
 
     override fun tryReserve(deadline: Long): Boolean {
         if (!isEnabled() || now() >= deadline - requestAverageProcessingTime.toMillis()) return false
