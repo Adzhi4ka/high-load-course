@@ -4,10 +4,7 @@ import java.time.Duration
 import java.util.*
 
 interface PaymentService {
-    /**
-     * Submit payment request to some external service.
-     */
-    fun tryReserveAccount(deadline: Long): PaymentExternalSystemAdapter?
+    fun selectAccount(deadline: Long): PaymentExternalSystemAdapter?
 
     fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, account: PaymentExternalSystemAdapter)
 }
@@ -19,11 +16,7 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun tryReserve(deadline: Long): Boolean
-
-    fun release()
-
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun performPayment(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
 
     fun name(): String
 

@@ -8,8 +8,8 @@ import io.prometheus.metrics.core.metrics.Summary
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import ru.quipy.common.utils.LeakingBucketRateLimiter
 import ru.quipy.common.utils.OngoingWindow
-import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -18,12 +18,6 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
-import java.time.Duration
-
-import ru.quipy.common.utils.LeakingBucketRateLimiter
-import ru.quipy.common.utils.TokenBucketRateLimiter
-import java.util.concurrent.TimeUnit
-
 
 @Configuration
 class PaymentAccountsConfig {
@@ -82,18 +76,7 @@ class PaymentAccountsConfig {
                     paymentService,
                     paymentProviderHostPort,
                     token,
-                    LeakingBucketRateLimiter(
-                        rate = 1L,
-                        window = Duration.ofMillis((1000L + it.rateLimitPerSec - 1) / it.rateLimitPerSec),
-                        bucketSize = 1
-                    ),
-                    // TokenBucketRateLimiter(
-                    //     rate = 1,
-                    //     bucketMaxCapacity = 1,
-                    //     window = (1000L + it.rateLimitPerSec - 1) / it.rateLimitPerSec,
-                    //     timeUnit = TimeUnit.MILLISECONDS
-                    // ),
-                    OngoingWindow(it.parallelRequests),
+                    LeakingBucketRateLimiter(it.rateLimitPerSec, OngoingWindow(it.parallelRequests)),
                     providerRequestLatency
                 )
             }

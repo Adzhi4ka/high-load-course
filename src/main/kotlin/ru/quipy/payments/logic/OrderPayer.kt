@@ -6,6 +6,7 @@ import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
@@ -24,7 +25,8 @@ import kotlin.math.ceil
 @Service
 class OrderPayer(
     paymentAccounts: List<PaymentExternalSystemAdapter>,
-    registry: MeterRegistry
+    registry: MeterRegistry,
+    @Value("\${payment.queue-capacity:2048}") queueCapacity: Int
 ) {
 
     companion object {
@@ -39,10 +41,9 @@ class OrderPayer(
 
     private val provider = paymentAccounts.single().accountProperties()
     private val averageMillis = provider.averageProcessingTime.toMillis().coerceAtLeast(1L)
-    private val estimatedRps = minOf(provider.rateLimitPerSec.toDouble(), provider.parallelRequests * 1000.0 / averageMillis)
-    private val paymentThreads = ceil(2 * estimatedRps * averageMillis / 1000).toInt()
-        .coerceIn(1, minOf(provider.parallelRequests, 128))
-    private val queueCapacity = ceil(estimatedRps * 6).toInt().coerceIn(1, 512)
+    private val providerRps = minOf(provider.rateLimitPerSec.toDouble(), provider.parallelRequests * 1000.0 / averageMillis)
+    private val paymentThreads = ceil(1.25 * providerRps * averageMillis / 1000).toInt().coerceIn(1, 128)
+    private val estimatedRps = minOf(providerRps, paymentThreads * 1000.0 / averageMillis)
 
     private val paymentExecutor = ThreadPoolExecutor(
         paymentThreads,
@@ -62,27 +63,19 @@ class OrderPayer(
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): CompletableFuture<Long> {
         val createdAt = System.currentTimeMillis()
-        if (deadline - createdAt <= averageMillis) throw PaymentRetryException("There is no time for payment")
+        val queued = paymentExecutor.queue.size
+        val expectedWait = ceil(queued * 1000 / (estimatedRps * 0.85)).toLong()
+        if (deadline - createdAt <= expectedWait + averageMillis) {
+            throw PaymentRetryException("There is no time for payment")
+        }
 
         return try {
             CompletableFuture.supplyAsync({
-                val account = paymentService.tryReserveAccount(deadline)
+                val account = paymentService.selectAccount(deadline)
                     ?: throw PaymentRetryException("No payment account resource available")
-                try {
-                    val createdEvent = paymentESService.create {
-                        it.create(
-                            paymentId,
-                            orderId,
-                            amount
-                        )
-                    }
-                    logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                    paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, account)
-                    createdAt
-                } finally {
-                    account.release()
-                }
+                paymentESService.create { it.create(paymentId, orderId, amount) }
+                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline, account)
+                createdAt
             }, paymentExecutor)
         } catch (e: RejectedExecutionException) {
             throw PaymentRetryException("Payment executor is busy")

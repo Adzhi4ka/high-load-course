@@ -1,37 +1,54 @@
 package ru.quipy.common.utils
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import org.slf4j.Logger
-import org.slf4j.LoggerFactory
 import java.time.Duration
-import java.util.concurrent.Executors
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 
-class LeakingBucketRateLimiter(
-    private val rate: Long,
-    private val window: Duration,
-    bucketSize: Int,
-) : RateLimiter {
-    private val rateLimiterScope = CoroutineScope(Executors.newSingleThreadExecutor().asCoroutineDispatcher())
-    private val queue = LinkedBlockingQueue<Int>(bucketSize)
+class LeakingBucketRateLimiter(ratePerSecond: Int, private val window: OngoingWindow) {
+    init { require(ratePerSecond > 0) }
 
-    override fun tick(): Boolean {
-        return queue.offer(1)
+    private val second = TimeUnit.SECONDS.toNanos(1)
+    private val intervalNanos = (second + ratePerSecond - 1) / ratePerSecond
+    private val turn = ReentrantLock(true)
+    private var nextStart = System.nanoTime()
+    private val rollingWindow = second + minOf(intervalNanos, TimeUnit.MILLISECONDS.toNanos(10))
+    private val starts = LongArray(ratePerSecond) { nextStart - rollingWindow }
+    private var oldest = 0
+
+    private fun acquire(latestStart: Long): Boolean {
+        fun remaining() = latestStart - System.currentTimeMillis()
+        if (!turn.tryLock(remaining(), TimeUnit.MILLISECONDS)) return false
+        try {
+            while (true) {
+                val now = System.nanoTime()
+                val wait = maxOf(nextStart - now, starts[oldest] + rollingWindow - now)
+                if (wait <= 0) break
+                if (wait >= TimeUnit.MILLISECONDS.toNanos(remaining())) return false
+                TimeUnit.NANOSECONDS.sleep(wait)
+            }
+            val left = remaining()
+            if (left <= 0 || !window.tryAcquire(Duration.ofMillis(left))) return false
+            if (remaining() <= 0) {
+                window.release()
+                return false
+            }
+            val started = System.nanoTime()
+            starts[oldest] = started
+            oldest = (oldest + 1) % starts.size
+            val late = (started - nextStart).coerceIn(0L, intervalNanos)
+            nextStart = started + intervalNanos - late
+            return true
+        } finally {
+            turn.unlock()
+        }
     }
 
-    private val releaseJob = rateLimiterScope.launch {
-        while (true) {
-            delay(window.toMillis())
-            for (i in 0L until rate) {
-                queue.poll()
-            }
+    fun <T : Any> withPermit(latestStart: Long, action: () -> T): T? {
+        if (!acquire(latestStart)) return null
+        return try {
+            action()
+        } finally {
+            window.release()
         }
-    }.invokeOnCompletion { th -> if (th != null) logger.error("Rate limiter release job completed", th) }
-
-    companion object {
-        private val logger: Logger = LoggerFactory.getLogger(LeakingBucketRateLimiter::class.java)
     }
 }
