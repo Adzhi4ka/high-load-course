@@ -1,6 +1,7 @@
 package ru.quipy.common.utils
 
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
@@ -35,7 +36,7 @@ class LeakingBucketRateLimiter(ratePerSecond: Int, private val window: OngoingWi
             val started = System.nanoTime()
             starts[oldest] = started
             oldest = (oldest + 1) % starts.size
-            val late = (started - nextStart).coerceIn(0L, intervalNanos)
+            val late = (started - nextStart).coerceIn(0L, maxOf(intervalNanos, TimeUnit.MILLISECONDS.toNanos(16)))
             nextStart = started + intervalNanos - late
             return true
         } finally {
@@ -43,12 +44,13 @@ class LeakingBucketRateLimiter(ratePerSecond: Int, private val window: OngoingWi
         }
     }
 
-    fun <T : Any> withPermit(latestStart: Long, action: () -> T): T? {
+    fun <T : Any> withPermit(latestStart: Long, action: () -> CompletableFuture<T>): CompletableFuture<T>? {
         if (!acquire(latestStart)) return null
         return try {
-            action()
-        } finally {
+            action().whenComplete { _, _ -> window.release() }
+        } catch (failure: Throwable) {
             window.release()
+            throw failure
         }
     }
 }
