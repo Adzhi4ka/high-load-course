@@ -251,7 +251,7 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun name() = properties.accountName
 
-    override fun maxParallelRequests() = properties.parallelRequests
+    override fun accountProperties() = properties
 
 }
 
