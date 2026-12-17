@@ -3,9 +3,13 @@ package ru.quipy.payments.config
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
+import io.prometheus.metrics.core.metrics.Summary
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import ru.quipy.common.utils.LeakingBucketRateLimiter
+import ru.quipy.common.utils.OngoingWindow
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -14,7 +18,6 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
-
 
 @Configuration
 class PaymentAccountsConfig {
@@ -36,7 +39,22 @@ class PaymentAccountsConfig {
     lateinit var allowedAccounts: List<String>
 
     @Bean
-    fun accountAdapters(paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>): List<PaymentExternalSystemAdapter> {
+    fun providerRequestLatency(registry: PrometheusMeterRegistry): Summary =
+        Summary.builder()
+            .name("payment_provider_request_latency_milliseconds")
+            .help("Provider HTTP call latency in milliseconds, including the response body.")
+            .quantile(0.5, 0.01)
+            .quantile(0.8, 0.005)
+            .quantile(0.95, 0.005)
+            .quantile(0.99, 0.005)
+            .labelNames("service", "account", "status_code")
+            .register(registry.prometheusRegistry)
+
+    @Bean
+    fun accountAdapters(
+        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+        providerRequestLatency: Summary
+    ): List<PaymentExternalSystemAdapter> {
         val request = HttpRequest.newBuilder()
             .uri(URI("http://${paymentProviderHostPort}/external/accounts?serviceName=$serviceName&token=$token"))
             .GET()
@@ -57,7 +75,9 @@ class PaymentAccountsConfig {
                     it,
                     paymentService,
                     paymentProviderHostPort,
-                    token
+                    token,
+                    LeakingBucketRateLimiter(it.rateLimitPerSec, OngoingWindow(it.parallelRequests)),
+                    providerRequestLatency
                 )
             }
     }

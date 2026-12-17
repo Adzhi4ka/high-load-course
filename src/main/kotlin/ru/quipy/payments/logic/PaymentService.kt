@@ -1,13 +1,13 @@
 package ru.quipy.payments.logic
 
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.*
 
 interface PaymentService {
-    /**
-     * Submit payment request to some external service.
-     */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun selectAccount(deadline: Long): PaymentExternalSystemAdapter?
+
+    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, account: PaymentExternalSystemAdapter): CompletableFuture<Unit>
 }
 
 /**
@@ -17,13 +17,14 @@ interface PaymentService {
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun performPayment(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long): CompletableFuture<Unit>
 
     fun name(): String
 
     fun price(): Int
 
     fun isEnabled(): Boolean
+    fun accountProperties(): PaymentAccountProperties
 }
 
 /**
